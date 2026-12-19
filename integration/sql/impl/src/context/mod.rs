@@ -158,6 +158,12 @@ pub struct Context<'a> {
     // an unaliased table stands for its full name (`orders` for
     // `FROM raw.orders`).
     correlation_names: Vec<HashMap<String, Vec<Ident>>>,
+    // When visiting the arms of a set operation (UNION/INTERSECT/EXCEPT), the
+    // output column names of the whole operation, taken positionally from its
+    // first branch. Every arm's SELECT names its projections from this list so
+    // that each output column merges the lineage of all branches under one
+    // name, as SQL defines. `None` outside a set operation.
+    union_output_names: Option<Vec<ColumnMeta>>,
 }
 
 impl<'a> Context<'a> {
@@ -180,6 +186,7 @@ impl<'a> Context<'a> {
             dialect,
             column_id: 0,
             correlation_names: Vec::new(),
+            union_output_names: None,
         }
     }
 
@@ -483,6 +490,14 @@ impl<'a> Context<'a> {
         if let Some(frame) = self.frames.last_mut() {
             frame.column.replace(ColumnMeta::new(name, None));
         }
+    }
+
+    pub fn union_output_names(&self) -> &Option<Vec<ColumnMeta>> {
+        &self.union_output_names
+    }
+
+    pub fn set_union_output_names(&mut self, names: Option<Vec<ColumnMeta>>) {
+        self.union_output_names = names;
     }
 
     pub fn set_default_database(&mut self, database: Option<String>) {

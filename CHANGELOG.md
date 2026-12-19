@@ -2,6 +2,11 @@
 
 ## [Unreleased](https://github.com/OpenLineage/OpenLineage/compare/1.56.0...HEAD)
 
+### Fixed
+
+* **SQL: Merge UNION branch columns under the first branch's names** [`#YYYY`](https://github.com/OpenLineage/OpenLineage/pull/YYYY) [@sshari94](https://github.com/sshari94)
+  *A set operation's output columns now take their names from the first branch and each merges the lineage of all branches, instead of reporting one column per branch alias (#5241).*
+
 ## [1.56.0](https://github.com/OpenLineage/OpenLineage/compare/1.55.0...1.56.0)
 
 ### Added

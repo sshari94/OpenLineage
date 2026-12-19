@@ -540,6 +540,13 @@ fn table_with_joins_relations(table: &TableWithJoins) -> impl Iterator<Item = &T
 
 impl Visit for Select {
     fn visit(&self, context: &mut Context) -> Result<()> {
+        // Set-operation output names apply to this SELECT's own projections,
+        // positionally. Take them now and suspend them so the FROM clause and
+        // any nested subqueries do not inherit them; restore before returning
+        // so sibling arms of the same operation still see them.
+        let union_names = context.union_output_names().clone();
+        context.set_union_output_names(None);
+
         // If we're selecting from a single table, that table becomes the default
         if let [t] = self.from.as_slice() {
             if let Some(ident) = get_table_name_from_table_factor(&t.relation, context) {
@@ -558,7 +565,7 @@ impl Visit for Select {
         }
         let tables_frame = context.with_correlation_names(names, |context| {
             let tables_frame = visit_from(&self.from, context)?;
-            visit_select_clauses(self, context)?;
+            visit_select_clauses(self, context, &union_names)?;
             Ok(tables_frame)
         })?;
 
@@ -583,6 +590,9 @@ impl Visit for Select {
 
         context.set_table_context(None);
         context.coalesce(tables_frame);
+
+        // Restore the set-operation names for sibling arms of the same operation.
+        context.set_union_output_names(union_names);
 
         Ok(())
     }
@@ -669,23 +679,40 @@ fn table_factor_alias(relation: &TableFactor) -> Option<&TableAlias> {
     }
 }
 
-fn visit_select_clauses(select: &Select, context: &mut Context) -> Result<()> {
-    for projection in &select.projection {
+fn visit_select_clauses(
+    select: &Select,
+    context: &mut Context,
+    union_names: &Option<Vec<ColumnMeta>>,
+) -> Result<()> {
+    for (idx, projection) in select.projection.iter().enumerate() {
+        // When this SELECT is an arm of a set operation, its output column at
+        // this position is named by the operation's first branch, overriding
+        // the projection's own alias so the arms merge under one name.
+        let union_name = union_names
+            .as_ref()
+            .and_then(|names| names.get(idx).cloned());
         match projection {
             SelectItem::UnnamedExpr(expr) => {
-                match expr {
-                    Expr::Identifier(id) => {
-                        context.set_column_context(Some(ColumnMeta::new(id.value.clone(), None)))
-                    }
-                    Expr::CompoundIdentifier(ids) => context.set_column_context(Some(
-                        ColumnMeta::new(ids.last().unwrap().value.clone(), None),
-                    )),
-                    _ => context.set_unnamed_column_context(),
-                };
+                if let Some(name) = union_name {
+                    context.set_column_context(Some(name));
+                } else {
+                    match expr {
+                        Expr::Identifier(id) => context
+                            .set_column_context(Some(ColumnMeta::new(id.value.clone(), None))),
+                        Expr::CompoundIdentifier(ids) => context.set_column_context(Some(
+                            ColumnMeta::new(ids.last().unwrap().value.clone(), None),
+                        )),
+                        _ => context.set_unnamed_column_context(),
+                    };
+                }
                 expr.visit(context)?;
             }
             SelectItem::ExprWithAlias { expr, alias } => {
-                context.set_column_context(Some(ColumnMeta::new(alias.value.clone(), None)));
+                if let Some(name) = union_name {
+                    context.set_column_context(Some(name));
+                } else {
+                    context.set_column_context(Some(ColumnMeta::new(alias.value.clone(), None)));
+                }
                 expr.visit(context)?;
             }
             _ => {}
@@ -702,6 +729,33 @@ fn visit_select_clauses(select: &Select, context: &mut Context) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The output column names of a set operation, taken positionally from its
+/// first (leftmost) branch, as SQL defines. Returns `None` when a name cannot
+/// be determined — a wildcard, or an unnamed computed expression — so the
+/// caller falls back to naming each branch's columns by its own projections.
+fn first_branch_output_names(set_expr: &SetExpr) -> Option<Vec<ColumnMeta>> {
+    match set_expr {
+        SetExpr::Select(select) => {
+            let mut names = Vec::with_capacity(select.projection.len());
+            for item in &select.projection {
+                let name = match item {
+                    SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
+                    SelectItem::UnnamedExpr(Expr::Identifier(id)) => id.value.clone(),
+                    SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids)) => {
+                        ids.last()?.value.clone()
+                    }
+                    _ => return None,
+                };
+                names.push(ColumnMeta::new(name, None));
+            }
+            Some(names)
+        }
+        SetExpr::SetOperation { left, .. } => first_branch_output_names(left),
+        SetExpr::Query(q) => first_branch_output_names(&q.body),
+        _ => None,
+    }
 }
 
 impl Visit for SetExpr {
@@ -724,6 +778,25 @@ impl Visit for SetExpr {
                 left,
                 right,
             } => {
+                // The whole operation's output columns take their names from the
+                // first branch (positionally), and each column's lineage is the
+                // union of all branches. Name every arm's projections from that
+                // first-branch list so the arms merge under one name instead of
+                // producing one column per branch alias. Skip it when an
+                // enclosing single column context already names the output (a
+                // scalar subquery), or when an outer set operation already set
+                // the names.
+                let set_names = if context.column_context().is_none()
+                    && context.union_output_names().is_none()
+                {
+                    first_branch_output_names(left)
+                } else {
+                    None
+                };
+                let applied = set_names.is_some();
+                if applied {
+                    context.set_union_output_names(set_names);
+                }
                 // Visit each arm in its own frame so FROM aliases from one arm
                 // cannot mask physical tables in another arm; `collect` still
                 // unions column ancestry and merges dependencies from both.
@@ -733,6 +806,9 @@ impl Visit for SetExpr {
                     let frame = context.pop_frame().unwrap();
                     context.collect(frame);
                     result?;
+                }
+                if applied {
+                    context.set_union_output_names(None);
                 }
                 Ok(())
             }
